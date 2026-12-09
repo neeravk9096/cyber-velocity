@@ -1,0 +1,6 @@
+{
+  "name": "CYBER VELOCITY: BEAT RIDER",
+  "description": "High-speed 3D cyberpunk hoverbike action-rhythm-roguelike racer with procedural 135 BPM synthwave Web Audio engine.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
