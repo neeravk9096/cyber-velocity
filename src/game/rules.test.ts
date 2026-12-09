@@ -8,7 +8,9 @@ import {
   createInitialUpgrades,
   DRAFT_INTERVAL_METERS,
   evaluateBeatTiming,
+  evaluateGyroTilt,
   pickUpgradeDraftOptions,
+  resolveControlMode,
   selectSafeBarrierLanes,
   shouldTriggerUpgradeDraft,
 } from './rules';
@@ -82,4 +84,41 @@ test('upgrade draft triggers on every 1,000m milestone and persists high score &
   assert.equal(noNewBest.highScore, 7420);
   assert.equal(noNewBest.totalCredits, 245);
   assert.equal(noNewBest.isNewBest, false);
+});
+
+test('control mode resolution auto-detects desktop/mobile and falls back cleanly without gyro', () => {
+  assert.equal(resolveControlMode('auto', false, true), 'buttons');
+  assert.equal(resolveControlMode('auto', true, true), 'tilt');
+  assert.equal(resolveControlMode('auto', true, false), 'buttons');
+  assert.equal(resolveControlMode('tilt', false, false), 'buttons');
+  assert.equal(resolveControlMode('tilt', false, true), 'tilt');
+  assert.equal(resolveControlMode('buttons', true, true), 'buttons');
+});
+
+test('gyro tilt enforces ±8deg deadzone, ±22deg lane threshold, baseline recalibration, and anti-jitter cooldown', () => {
+  // Within ±8° deadzone -> zero steering and zero bank
+  const calm = evaluateGyroTilt(6, 0, 0, true, 0.016);
+  assert.equal(calm.steerDelta, 0);
+  assert.equal(calm.bankRadians, 0);
+
+  // Mid tilt (15°) -> banks bike smoothly without triggering lane switch
+  const mid = evaluateGyroTilt(15, 0, 0, true, 0.016);
+  assert.equal(mid.steerDelta, 0);
+  assert.ok(mid.bankRadians < 0);
+
+  // Past +22° -> triggers right lane switch and sets cooldown + disarms neutralReady
+  const rightSwitch = evaluateGyroTilt(25, 0, 0, true, 0.016);
+  assert.equal(rightSwitch.steerDelta, 1);
+  assert.ok(rightSwitch.nextCooldown > 0.3);
+  assert.equal(rightSwitch.nextNeutralReady, false);
+
+  // Sustained shake at +24° before re-entering neutral -> does not double-fire
+  const jitter = evaluateGyroTilt(24, 0, 0, rightSwitch.nextNeutralReady, 0.016);
+  assert.equal(jitter.steerDelta, 0);
+
+  // Recalibrated baseline at +18° makes +18° neutral and -6° (-24° relative) steer left
+  const recenteredNeutral = evaluateGyroTilt(18, 18, 0, true, 0.016);
+  assert.equal(recenteredNeutral.steerDelta, 0);
+  const recenteredLeft = evaluateGyroTilt(-6, 18, 0, true, 0.016);
+  assert.equal(recenteredLeft.steerDelta, -1);
 });

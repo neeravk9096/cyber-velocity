@@ -278,3 +278,82 @@ export function computePersistedProgress(
     isNewBest,
   };
 }
+
+export type ControlModeSetting = 'auto' | 'buttons' | 'tilt';
+export type ActiveControlMode = 'buttons' | 'tilt';
+
+export const TILT_DEADZONE_DEG = 8;
+export const TILT_SWITCH_THRESHOLD_DEG = 22;
+export const TILT_REARM_DEG = 14;
+export const TILT_COOLDOWN_SEC = 0.36;
+
+export function resolveControlMode(
+  setting: ControlModeSetting,
+  isMobileDevice: boolean,
+  gyroAvailable: boolean,
+): ActiveControlMode {
+  if (setting === 'buttons') return 'buttons';
+  if (setting === 'tilt') return gyroAvailable ? 'tilt' : 'buttons';
+  return isMobileDevice && gyroAvailable ? 'tilt' : 'buttons';
+}
+
+export interface TiltStepResult {
+  relativeDeg: number;
+  steerDelta: -1 | 0 | 1;
+  nextCooldown: number;
+  nextNeutralReady: boolean;
+  bankRadians: number;
+}
+
+/**
+ * Evaluates gyroscope gamma tilt relative to a calibrated baseline.
+ * Enforces ±8° deadzone, ±22° lane switch threshold, re-arm/cooldown anti-jitter,
+ * and smooth hoverbike roll feedback.
+ */
+export function evaluateGyroTilt(
+  rawGammaDeg: number,
+  baselineDeg: number,
+  cooldownSec: number,
+  neutralReady: boolean,
+  dt: number,
+): TiltStepResult {
+  const relativeDeg = Math.max(-45, Math.min(45, rawGammaDeg - baselineDeg));
+  const absTilt = Math.abs(relativeDeg);
+  let nextCooldown = Math.max(0, cooldownSec - Math.max(0, dt));
+  let nextNeutralReady = neutralReady;
+  let steerDelta: -1 | 0 | 1 = 0;
+
+  if (absTilt <= TILT_DEADZONE_DEG) {
+    nextNeutralReady = true;
+    return {
+      relativeDeg,
+      steerDelta: 0,
+      nextCooldown,
+      nextNeutralReady,
+      bankRadians: 0,
+    };
+  }
+
+  if (absTilt <= TILT_REARM_DEG) {
+    nextNeutralReady = true;
+  }
+
+  if (absTilt >= TILT_SWITCH_THRESHOLD_DEG && nextCooldown <= 0 && nextNeutralReady) {
+    steerDelta = relativeDeg > 0 ? 1 : -1;
+    nextCooldown = TILT_COOLDOWN_SEC;
+    nextNeutralReady = false;
+  }
+
+  const effectiveDeg =
+    Math.sign(relativeDeg) * Math.max(0, absTilt - TILT_DEADZONE_DEG);
+  const bankRadians = Math.max(-0.48, Math.min(0.48, -effectiveDeg * 0.016));
+
+  return {
+    relativeDeg,
+    steerDelta,
+    nextCooldown,
+    nextNeutralReady,
+    bankRadians,
+  };
+}
+
