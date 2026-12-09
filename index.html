@@ -597,7 +597,7 @@
 
     @media (max-width: 820px), (pointer: coarse) {
       #corner-controls {
-        bottom: 66px;
+        bottom: 84px;
         padding: 0 14px;
       }
       .hud-bottom-beat {
@@ -734,9 +734,13 @@
       box-shadow: 0 0 24px rgba(245, 196, 81, 0.44);
     }
 
-    .touch-pad-btn:active {
+    .touch-pad-btn:active,
+    .touch-pad-btn.holding {
       transform: scale(0.96);
       background: rgba(0, 240, 255, 0.28);
+      border-color: #9dfbff;
+      color: #ffffff;
+      box-shadow: 0 0 24px rgba(0, 240, 255, 0.48);
     }
 
     .touch-pad-btn.pulse-btn:active {
@@ -1212,7 +1216,7 @@
     </div>
 
     <div id="control-hint-line" class="control-hint-line">
-      A / D OR &larr; / &rarr; STEER &nbsp;&middot;&nbsp; SPACE / &uarr; PULSE-BLAST ON BEAT &nbsp;&middot;&nbsp; C MODE &nbsp;&middot;&nbsp; P PAUSE &nbsp;&middot;&nbsp; M MUTE
+      HOLD A / D OR &larr; / &rarr; OR DRAG TO GLIDE &nbsp;&middot;&nbsp; SPACE / &uarr; PULSE-BLAST ON BEAT &nbsp;&middot;&nbsp; C MODE &nbsp;&middot;&nbsp; P PAUSE
     </div>
   </section>
 
@@ -1402,7 +1406,9 @@
     const BPM = 135;
     const BEAT_SEC = 60 / BPM;
     const SIXTEENTH_SEC = BEAT_SEC / 4;
-    const LANE_X = [-3.6, 0, 3.6];
+    const ROAD_HALF_WIDTH = 4.5;
+    const SPAWN_HALF_WIDTH = 3.85;
+    const ANALOG_SLIDE_SPEED = 13.5;
     const DRAFT_INTERVAL = 1000;
 
     const UPGRADE_CATALOG = [
@@ -3139,10 +3145,12 @@
     const state = {
       phase: 'title', // 'title' | 'playing' | 'upgrade' | 'paused' | 'gameover'
       elapsed: 0,
-      lane: 1,
-      bikeX: 0,
+      playerX: 0,
+      targetX: 0,
       bikeTilt: 0,
       bikeStretchZ: 1,
+      steerSfxCooldown: 0,
+      prevSteerDir: 0,
       score: 0,
       distance: 0,
       speed: 58,
@@ -3246,6 +3254,7 @@
       dom.hudSpeed.textContent = Math.round(state.speed * 3.6);
       const rem = Math.max(0, Math.round(state.nextDraftMeters - state.distance));
       dom.hudNextDraft.textContent = `DRAFT ${rem}M`;
+      canvasRoot.dataset.playerX = state.playerX.toFixed(2);
     }
 
     function setMuteUI(muted) {
@@ -3258,9 +3267,22 @@
       }
     }
 
+    function releaseActiveSteerInputs() {
+      if (typeof keysHeld !== 'undefined') keysHeld.clear();
+      if (typeof controlState !== 'undefined') {
+        controlState.holdLeft = false;
+        controlState.holdRight = false;
+        controlState.touchDragging = false;
+        controlState.dragActiveTouchId = null;
+      }
+      if (dom.touchLeft) dom.touchLeft.classList.remove('holding');
+      if (dom.touchRight) dom.touchRight.classList.remove('holding');
+    }
+
     function setPhase(nextPhase) {
       state.phase = nextPhase;
       document.body.dataset.state = nextPhase;
+      if (nextPhase !== 'playing') releaseActiveSteerInputs();
     }
 
     function resetRunAndStart(deferAudio) {
@@ -3270,10 +3292,13 @@
       clearAllPools();
       particles.clear();
 
-      state.lane = 1;
-      state.bikeX = 0;
+      releaseActiveSteerInputs();
+      state.playerX = 0;
+      state.targetX = 0;
       state.bikeTilt = 0;
       state.bikeStretchZ = 1;
+      state.steerSfxCooldown = 0;
+      state.prevSteerDir = 0;
       state.score = 0;
       state.distance = 0;
       state.speed = 58;
@@ -3306,25 +3331,23 @@
         hyperCapacitor: 0
       };
 
-      // Pre-seed welcoming Rhythm Orbs & Boost Pad so the highway is immediately alive on launch
+      // Pre-seed welcoming Rhythm Orbs & Boost Pad along a smooth continuous arc
       const starterOrbs = [
-        { lane: 1, z: -52 },
-        { lane: 2, z: -88 },
-        { lane: 0, z: -122 }
+        { x: 0, z: -52 },
+        { x: 2.5, z: -86 },
+        { x: -2.6, z: -120 }
       ];
       for (const s of starterOrbs) {
         const orb = acquireEntity('orb');
         if (orb) {
-          orb.lane = s.lane;
-          orb.x = LANE_X[s.lane];
+          orb.x = s.x;
           orb.z = s.z;
           orb.mesh.position.set(orb.x, 0, orb.z);
         }
       }
       const starterPad = acquireEntity('boost');
       if (starterPad) {
-        starterPad.lane = 1;
-        starterPad.x = LANE_X[1];
+        starterPad.x = 0.4;
         starterPad.z = -152;
         starterPad.mesh.position.set(starterPad.x, 0, starterPad.z);
       }
@@ -3446,19 +3469,8 @@
     }
 
     /* =========================================================================
-       9. PLAYER ACTIONS: STEERING & BEAT-SYNC PULSE-BLAST
+       9. PLAYER ACTIONS: CONTINUOUS ANALOG STEERING & BEAT-SYNC PULSE-BLAST
        ========================================================================= */
-    function steerLane(delta) {
-      if (state.phase !== 'playing' || state.defeatBeatTimer > 0) return;
-      const nextLane = Math.max(0, Math.min(2, state.lane + delta));
-      if (nextLane !== state.lane) {
-        state.lane = nextLane;
-        state.bikeTilt = -delta * 0.52;
-        audio.sfxLaneSwitch(delta);
-        particles.burst(state.bikeX, 0.72, 1.5, 5, 6, 0x00f0ff, 0.55);
-      }
-    }
-
     function executePulseBlast() {
       const cdBase = 0.42 * Math.pow(0.74, state.upgrades.phaseThrusters);
       state.pulseCooldown = cdBase;
@@ -3469,12 +3481,11 @@
       const doubleWide = state.upgrades.doublePulse > 0;
       audio.sfxPulseBlast(doubleWide);
 
-      // Spawn forward Pulse-Blast shockwave projectile
+      // Spawn forward Pulse-Blast shockwave projectile aligned with playerX
       const wave = acquireEntity('pulse');
       if (wave) {
-        wave.x = state.bikeX;
+        wave.x = state.playerX;
         wave.z = -2.2;
-        wave.lane = state.lane;
         wave.wide = doubleWide;
         wave.life = 0.52;
         wave.mesh.position.set(wave.x, 0, wave.z);
@@ -3482,21 +3493,21 @@
       }
 
       // Immediate close-range beat slice check for orbs & drones right in front of the bike
-      const laneReach = doubleWide ? 5.6 : 2.3;
+      const reachX = doubleWide ? 5.6 : 2.35;
       let slicedAny = false;
       for (const poolType of ['orb', 'drone']) {
         const list = pools[poolType];
         for (let i = 0; i < list.length; i++) {
           const e = list[i];
           if (!e.active) continue;
-          if (e.z > -15 && e.z < 2.2 && Math.abs(e.x - state.bikeX) <= laneReach) {
+          if (e.z > -15 && e.z < 2.2 && Math.abs(e.x - state.playerX) <= reachX) {
             sliceTarget(e, true);
             slicedAny = true;
           }
         }
       }
 
-      particles.burst(state.bikeX, 0.9, -2.0, doubleWide ? 18 : 11, 12, doubleWide ? 0xf5c451 : 0x00f0ff, 0.85);
+      particles.burst(state.playerX, 0.9, -2.0, doubleWide ? 18 : 11, 12, doubleWide ? 0xf5c451 : 0x00f0ff, 0.85);
       if (!slicedAny) {
         const judge = evaluateBeatNow();
         if (judge.rating === 'PERFECT') {
@@ -3576,7 +3587,7 @@
         state.invulnTimer = 0.95;
         state.hitstopTimer = 0.065;
         state.trauma = Math.min(1, state.trauma + 0.62);
-        particles.burst(state.bikeX, 1.0, 0, 20, 15, 0xff2e55, 1.05);
+        particles.burst(state.playerX, 1.0, 0, 20, 15, 0xff2e55, 1.05);
         audio.sfxCrash(false);
         renderShieldSockets();
         showBeatFeedback(state.shields === 0 ? 'SHIELD DEPLETED!' : 'SHIELD IMPACT', 'crimson');
@@ -3586,28 +3597,31 @@
         state.trauma = 1.0;
         state.defeatBeatTimer = 0.55;
         bike.root.visible = false;
-        particles.burst(state.bikeX, 1.0, 0, 42, 22, 0xff2e55, 1.35);
-        particles.burst(state.bikeX, 1.1, 0, 26, 18, 0xf5c451, 1.1);
+        particles.burst(state.playerX, 1.0, 0, 42, 22, 0xff2e55, 1.35);
+        particles.burst(state.playerX, 1.1, 0, 26, 18, 0xf5c451, 1.1);
         audio.sfxCrash(true);
         showBeatFeedback('HULL BREACHED', 'crimson');
       }
     }
 
     /* =========================================================================
-       10. FAIR WAVE SPAWNER (ALWAYS LEAVES >= 1 OPEN LANE)
+       10. CONTINUOUS FULL-TRACK FAIR WAVE SPAWNER
        ========================================================================= */
+    function randomTrackX(halfRange) {
+      const lim = halfRange || SPAWN_HALF_WIDTH;
+      return (Math.random() * 2 - 1) * lim;
+    }
+
     function spawnWave() {
       const d = state.distance;
       const ramp = Math.min(1, d / 4500);
       const spawnZ = -142;
 
-      // During first 3.4s grace period, spawn exciting Cyan Rhythm Orbs & Boost Pads on clear paths
+      // During first 3.4s grace period, spawn exciting Cyan Rhythm Orbs smoothly across the road
       if (state.spawnGraceTimer > 0) {
-        const orbLane = Math.floor(Math.random() * 3);
         const orb = acquireEntity('orb');
         if (orb) {
-          orb.lane = orbLane;
-          orb.x = LANE_X[orbLane];
+          orb.x = randomTrackX(3.5);
           orb.z = spawnZ;
           orb.mesh.position.set(orb.x, 0, orb.z);
         }
@@ -3618,58 +3632,80 @@
       const doubleChance = d < 350 ? 0 : Math.min(0.44, ((d - 350) / 3000) * 0.44);
       const droneChance = d < 220 ? 0.08 : Math.min(0.28, 0.12 + ramp * 0.18);
 
-      // 1. Barrier Wave (always leaves >= 1 safe lane, often placing a Rhythm Orb in the safe lane!)
+      // 1. Barrier Wave (continuous X placement with guaranteed navigable open corridor)
       if (roll < 0.52) {
-        const openLane = Math.floor(Math.random() * 3);
         const wantDouble = Math.random() < doubleChance;
-        const blockedLanes = wantDouble
-          ? [0, 1, 2].filter((l) => l !== openLane)
-          : [Math.floor(Math.random() * 3)];
+        const barrierXs = [];
+        let openX = 0;
 
-        for (const bl of blockedLanes) {
+        if (wantDouble) {
+          // Pick one of 3 clean continuous corridor layouts so a wide safe gap ALWAYS exists
+          const layout = Math.random();
+          if (layout < 0.34) {
+            // Left + Right flanking a central open corridor
+            const gapCenter = randomTrackX(0.75);
+            barrierXs.push(THREE.MathUtils.clamp(gapCenter - 3.45, -3.9, -2.5));
+            barrierXs.push(THREE.MathUtils.clamp(gapCenter + 3.45, 2.5, 3.9));
+            openX = gapCenter;
+          } else if (layout < 0.67) {
+            // Left cluster leaving right corridor wide open
+            barrierXs.push(-3.55, -0.45);
+            openX = 3.15 + (Math.random() - 0.5) * 0.9;
+          } else {
+            // Right cluster leaving left corridor wide open
+            barrierXs.push(0.45, 3.55);
+            openX = -3.15 + (Math.random() - 0.5) * 0.9;
+          }
+        } else {
+          const bx = randomTrackX(3.55);
+          barrierXs.push(bx);
+          // Place bonus orb well clear of the barrier
+          openX = bx >= 0
+            ? THREE.MathUtils.clamp(bx - 3.6 - Math.random() * 1.4, -3.8, -0.5)
+            : THREE.MathUtils.clamp(bx + 3.6 + Math.random() * 1.4, 0.5, 3.8);
+        }
+
+        for (const bx of barrierXs) {
           const b = acquireEntity('barrier');
           if (b) {
-            b.lane = bl;
-            b.x = LANE_X[bl];
+            b.x = bx;
             b.z = spawnZ;
             b.mesh.position.set(b.x, 0, b.z);
           }
         }
 
-        // Place an enticing Rhythm Orb or Pickup in an open lane
-        const freeLanes = [0, 1, 2].filter((l) => !blockedLanes.includes(l));
-        const bonusLane = freeLanes[Math.floor(Math.random() * freeLanes.length)];
-        if (Math.random() < 0.72) {
+        // Place an enticing Rhythm Orb in the guaranteed clear corridor
+        if (Math.random() < 0.75) {
           const orb = acquireEntity('orb');
           if (orb) {
-            orb.lane = bonusLane;
-            orb.x = LANE_X[bonusLane];
+            orb.x = THREE.MathUtils.clamp(openX, -SPAWN_HALF_WIDTH, SPAWN_HALF_WIDTH);
             orb.z = spawnZ - 6;
             orb.mesh.position.set(orb.x, 0, orb.z);
           }
         }
       }
-      // 2. Rhythm Orb Trio / Beat Run
+      // 2. Smooth Continuous Rhythm Orb Slalom Arc
       else if (roll < 0.52 + (1 - 0.52 - droneChance - 0.16)) {
-        const lane = Math.floor(Math.random() * 3);
+        const startX = randomTrackX(3.2);
+        const driftDir = startX > 0 ? -1 : 1;
+        const stepX = driftDir * (1.2 + Math.random() * 1.4);
         for (let k = 0; k < 2; k++) {
           const orb = acquireEntity('orb');
           if (orb) {
-            orb.lane = lane;
-            orb.x = LANE_X[lane];
+            orb.x = THREE.MathUtils.clamp(startX + k * stepX, -SPAWN_HALF_WIDTH, SPAWN_HALF_WIDTH);
             orb.z = spawnZ - k * 14;
             orb.mesh.position.set(orb.x, 0, orb.z);
           }
         }
       }
-      // 3. Strafing Armored Energy Drone (Distinct Enemy Behavior!)
+      // 3. Strafing Armored Energy Drone (Smooth Continuous X Strafing)
       else if (roll < 0.84) {
-        const startLane = Math.floor(Math.random() * 3);
+        const startX = randomTrackX(3.4);
         const drone = acquireEntity('drone');
         if (drone) {
-          drone.lane = startLane;
-          drone.targetLane = (startLane + (Math.random() < 0.5 ? 1 : 2)) % 3;
-          drone.x = LANE_X[startLane];
+          drone.x = startX;
+          drone.targetX = startX > 0 ? -randomTrackX(1.6) - 1.5 : randomTrackX(1.6) + 1.5;
+          drone.targetX = THREE.MathUtils.clamp(drone.targetX, -SPAWN_HALF_WIDTH, SPAWN_HALF_WIDTH);
           drone.z = spawnZ;
           drone.strafeTimer = 0.9;
           drone.mesh.position.set(drone.x, 0, drone.z);
@@ -3677,21 +3713,19 @@
       }
       // 4. Gold Boost Pad or Energy Shield Cell
       else {
-        const lane = Math.floor(Math.random() * 3);
+        const px = randomTrackX(3.5);
         const needShield = state.shields < state.maxShields && Math.random() < 0.45;
         if (needShield) {
           const cell = acquireEntity('shield');
           if (cell) {
-            cell.lane = lane;
-            cell.x = LANE_X[lane];
+            cell.x = px;
             cell.z = spawnZ;
             cell.mesh.position.set(cell.x, 0, cell.z);
           }
         } else {
           const pad = acquireEntity('boost');
           if (pad) {
-            pad.lane = lane;
-            pad.x = LANE_X[lane];
+            pad.x = px;
             pad.z = spawnZ;
             pad.mesh.position.set(pad.x, 0, pad.z);
           }
@@ -3700,12 +3734,10 @@
     }
 
     /* =========================================================================
-       11. CONTROL MODE SYSTEM, MOBILE TILT (GYRO) & INPUT HANDLING
+       11. CONTROL MODE SYSTEM, CONTINUOUS GYRO TILT, TOUCH-DRAG & INPUT HANDLING
        ========================================================================= */
-    const TILT_DEADZONE_DEG = 8;
-    const TILT_SWITCH_THRESHOLD_DEG = 22;
-    const TILT_REARM_DEG = 14;
-    const TILT_COOLDOWN_SEC = 0.36;
+    const TILT_DEADZONE_DEG = 3;
+    const TILT_MAX_DEG = 25;
 
     function detectMobileDevice() {
       const coarse = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
@@ -3722,11 +3754,18 @@
       gyroReceivedEvent: false,
       gyroProbeTimer: null,
       rawGamma: 0,
+      smoothedGamma: 0,
       tiltBaseline: 0,
       tiltBaselineCaptured: false,
-      tiltCooldown: 0,
-      tiltNeutralReady: true,
       gyroBankTarget: 0,
+      holdLeft: false,
+      holdRight: false,
+      touchDragging: false,
+      dragActiveTouchId: null,
+      dragStartClientX: 0,
+      dragStartClientY: 0,
+      dragStartTargetX: 0,
+      dragMoved: false,
       toastTimer: null
     };
 
@@ -3757,6 +3796,7 @@
       controlState.rawGamma = e.gamma;
       if (!controlState.tiltBaselineCaptured) {
         controlState.tiltBaseline = e.gamma;
+        controlState.smoothedGamma = e.gamma;
         controlState.tiltBaselineCaptured = true;
       }
     }
@@ -3803,9 +3843,9 @@
 
       if (dom.controlHintLine) {
         if (controlState.activeMode === 'tilt') {
-          dom.controlHintLine.textContent = 'TILT PHONE LEFT / RIGHT TO STEER \u00b7 TAP SCREEN OR PULSE BUTTON ON BEAT \u00b7 RE-CENTER ANYTIME';
+          dom.controlHintLine.textContent = 'TILT SMOOTHLY LEFT / RIGHT TO GLIDE \u00b7 TAP SCREEN OR PULSE BUTTON ON BEAT \u00b7 RE-CENTER ANYTIME';
         } else {
-          dom.controlHintLine.textContent = 'A / D OR \u2190 / \u2192 OR CORNER BUTTONS TO STEER \u00b7 SPACE / \u2191 PULSE-BLAST ON BEAT \u00b7 C MODE \u00b7 P PAUSE';
+          dom.controlHintLine.textContent = 'HOLD A / D OR \u2190 / \u2192 OR DRAG TO GLIDE \u00b7 SPACE / \u2191 PULSE-BLAST ON BEAT \u00b7 C MODE \u00b7 P PAUSE';
         }
       }
     }
@@ -3834,10 +3874,9 @@
       const startListeningAndProbe = () => {
         attachGyroListener();
         controlState.activeMode = 'tilt';
-        controlState.tiltNeutralReady = true;
-        controlState.tiltCooldown = 0;
         if (controlState.gyroReceivedEvent) {
           controlState.tiltBaseline = controlState.rawGamma;
+          controlState.smoothedGamma = controlState.rawGamma;
           controlState.tiltBaselineCaptured = true;
         } else {
           controlState.tiltBaselineCaptured = false;
@@ -3856,7 +3895,6 @@
 
       if (typeof window.DeviceOrientationEvent !== 'undefined' && typeof window.DeviceOrientationEvent.requestPermission === 'function') {
         if (!fromUserGesture) {
-          // Defer iOS 13+ permission prompt until LAUNCH RUN or explicit button tap
           controlState.activeMode = 'tilt';
           syncControlModeUI();
           return;
@@ -3900,10 +3938,10 @@
 
     function recenterTilt() {
       controlState.tiltBaseline = controlState.rawGamma;
+      controlState.smoothedGamma = controlState.rawGamma;
       controlState.tiltBaselineCaptured = true;
-      controlState.tiltNeutralReady = true;
-      controlState.tiltCooldown = 0;
       controlState.gyroBankTarget = 0;
+      state.targetX = 0;
       showToast('Tilt angle re-centered', 'cyan');
     }
 
@@ -3972,19 +4010,14 @@
 
       if (state.phase !== 'playing') return;
 
-      // Edge-triggered one-shot lane switching & pulse blast (no key-repeat spam)
-      if (!keysHeld.has(code)) {
+      // Hold-to-slide continuous steering for Left/Right/A/D, edge-triggered Pulse-Blast for Space/Up/W
+      if (code === 'ArrowLeft' || code === 'KeyA' || code === 'ArrowRight' || code === 'KeyD') {
+        e.preventDefault();
         keysHeld.add(code);
-        if (code === 'ArrowLeft' || code === 'KeyA') {
-          e.preventDefault();
-          steerLane(-1);
-        } else if (code === 'ArrowRight' || code === 'KeyD') {
-          e.preventDefault();
-          steerLane(1);
-        } else if (code === 'Space' || code === 'ArrowUp' || code === 'KeyW') {
-          e.preventDefault();
-          requestPulseBlast();
-        }
+      } else if ((code === 'Space' || code === 'ArrowUp' || code === 'KeyW') && !keysHeld.has(code)) {
+        e.preventDefault();
+        keysHeld.add(code);
+        requestPulseBlast();
       }
     });
 
@@ -3993,18 +4026,14 @@
     });
 
     window.addEventListener('blur', () => {
-      keysHeld.clear();
+      releaseActiveSteerInputs();
     });
 
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) keysHeld.clear();
+      if (document.hidden) releaseActiveSteerInputs();
     });
 
-    // Touch swipe & tap-to-pulse on canvas (Tilt mode = tap anywhere to pulse-blast; Buttons mode = swipe or tap)
-    let touchStartX = 0;
-    let touchStartY = 0;
-    let touchSwiped = false;
-
+    // Continuous Touch-Drag steering on canvas (Buttons mode) & Tap-Anywhere Pulse-Blast (Tilt mode + quick tap)
     renderer.domElement.addEventListener('touchstart', (e) => {
       if (state.phase !== 'playing' || !e.touches.length) return;
       if (!audio.isPlayingMusic && !audio.muted) audio.startMusic();
@@ -4012,26 +4041,68 @@
         requestPulseBlast();
         return;
       }
-      touchStartX = e.touches[0].clientX;
-      touchStartY = e.touches[0].clientY;
-      touchSwiped = false;
+      const t = e.changedTouches[0] || e.touches[0];
+      controlState.touchDragging = true;
+      controlState.dragActiveTouchId = t.identifier;
+      controlState.dragStartClientX = t.clientX;
+      controlState.dragStartClientY = t.clientY;
+      controlState.dragStartTargetX = state.targetX;
+      controlState.dragMoved = false;
     }, { passive: true });
 
     renderer.domElement.addEventListener('touchmove', (e) => {
-      if (state.phase !== 'playing' || controlState.activeMode === 'tilt' || touchSwiped || !e.touches.length) return;
-      const dx = e.touches[0].clientX - touchStartX;
-      if (Math.abs(dx) > 34) {
-        steerLane(dx > 0 ? 1 : -1);
-        touchSwiped = true;
+      if (state.phase !== 'playing' || controlState.activeMode === 'tilt' || !controlState.touchDragging) return;
+      let activeTouch = null;
+      for (let i = 0; i < e.touches.length; i++) {
+        if (e.touches[i].identifier === controlState.dragActiveTouchId) {
+          activeTouch = e.touches[i];
+          break;
+        }
       }
-    }, { passive: true });
+      if (!activeTouch) return;
+      e.preventDefault();
+      const dx = activeTouch.clientX - controlState.dragStartClientX;
+      if (!controlState.dragMoved && Math.abs(dx) > 5) {
+        controlState.dragMoved = true;
+      }
+      if (controlState.dragMoved) {
+        const dragSpanPx = Math.max(220, window.innerWidth * 0.72);
+        const worldDelta = (dx / dragSpanPx) * (ROAD_HALF_WIDTH * 2);
+        state.targetX = THREE.MathUtils.clamp(
+          controlState.dragStartTargetX + worldDelta,
+          -ROAD_HALF_WIDTH,
+          ROAD_HALF_WIDTH
+        );
+      }
+    }, { passive: false });
+
+    function finishTouchDrag(e, allowTapPulse) {
+      if (!controlState.touchDragging) return;
+      let endedTouch = null;
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        if (e.changedTouches[i].identifier === controlState.dragActiveTouchId) {
+          endedTouch = e.changedTouches[i];
+          break;
+        }
+      }
+      if (!endedTouch) return;
+      const wasTap = allowTapPulse && !controlState.dragMoved;
+      const dy = controlState.dragStartClientY - endedTouch.clientY;
+      controlState.touchDragging = false;
+      controlState.dragActiveTouchId = null;
+      controlState.dragMoved = false;
+      if (wasTap && state.phase === 'playing' && dy >= -28) {
+        requestPulseBlast();
+      }
+    }
 
     renderer.domElement.addEventListener('touchend', (e) => {
-      if (state.phase !== 'playing' || controlState.activeMode === 'tilt') return;
-      if (!touchSwiped) {
-        const dy = e.changedTouches.length ? (touchStartY - e.changedTouches[0].clientY) : 0;
-        if (dy >= -24) requestPulseBlast();
-      }
+      if (controlState.activeMode === 'tilt') return;
+      finishTouchDrag(e, true);
+    }, { passive: true });
+
+    renderer.domElement.addEventListener('touchcancel', (e) => {
+      finishTouchDrag(e, false);
     }, { passive: true });
 
     renderer.domElement.addEventListener('pointerdown', (e) => {
@@ -4106,18 +4177,30 @@
       setPhase('title');
     });
 
-    dom.touchLeft.addEventListener('pointerdown', (e) => {
-      e.preventDefault();
-      e.currentTarget.blur();
-      if (!audio.isPlayingMusic && !audio.muted) audio.startMusic();
-      steerLane(-1);
-    });
-    dom.touchRight.addEventListener('pointerdown', (e) => {
-      e.preventDefault();
-      e.currentTarget.blur();
-      if (!audio.isPlayingMusic && !audio.muted) audio.startMusic();
-      steerLane(1);
-    });
+    // Continuous Hold-to-Slide On-Screen Corner Steer Buttons
+    function bindHoldSteerButton(btn, side) {
+      const setHeld = (active) => {
+        if (side === 'left') controlState.holdLeft = active;
+        else controlState.holdRight = active;
+        btn.classList.toggle('holding', active);
+      };
+      btn.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        btn.blur();
+        if (!audio.isPlayingMusic && !audio.muted) audio.startMusic();
+        if (btn.setPointerCapture) {
+          try { btn.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
+        }
+        setHeld(true);
+      });
+      btn.addEventListener('pointerup', () => setHeld(false));
+      btn.addEventListener('pointercancel', () => setHeld(false));
+      btn.addEventListener('lostpointercapture', () => setHeld(false));
+    }
+
+    bindHoldSteerButton(dom.touchLeft, 'left');
+    bindHoldSteerButton(dom.touchRight, 'right');
+
     dom.touchPulse.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       e.currentTarget.blur();
@@ -4313,40 +4396,53 @@
       // Scroll world & update hoverbike kinematics
       updateWorldBackdrop(dt, state.speed, beatPulse);
 
-      // Mobile Tilt (Gyroscope) steering with ±8° deadzone, ±22° lane switch & anti-jitter cooldown
-      if (controlState.activeMode === 'tilt' && controlState.gyroReceivedEvent) {
-        controlState.tiltCooldown = Math.max(0, controlState.tiltCooldown - dt);
-        const relTilt = controlState.rawGamma - controlState.tiltBaseline;
+      // Continuous Analog Steering: Hold-to-Slide Keyboard/Buttons, Touch-Drag, or Continuous Mobile Tilt
+      if (state.steerSfxCooldown > 0) state.steerSfxCooldown = Math.max(0, state.steerSfxCooldown - dt);
+
+      const leftHeld = keysHeld.has('ArrowLeft') || keysHeld.has('KeyA') || controlState.holdLeft;
+      const rightHeld = keysHeld.has('ArrowRight') || keysHeld.has('KeyD') || controlState.holdRight;
+      const steerAxis = (rightHeld ? 1 : 0) - (leftHeld ? 1 : 0);
+
+      if (steerAxis !== 0) {
+        state.targetX = THREE.MathUtils.clamp(
+          state.targetX + steerAxis * ANALOG_SLIDE_SPEED * dt,
+          -ROAD_HALF_WIDTH,
+          ROAD_HALF_WIDTH
+        );
+        if (state.prevSteerDir !== steerAxis && state.steerSfxCooldown <= 0) {
+          audio.sfxLaneSwitch(steerAxis);
+          state.steerSfxCooldown = 0.24;
+        }
+        controlState.gyroBankTarget = 0;
+      } else if (controlState.activeMode === 'tilt' && controlState.gyroReceivedEvent) {
+        // Smooth raw gamma sensor and map ±3° deadzone..±25° directly to [-ROAD_HALF_WIDTH, +ROAD_HALF_WIDTH]
+        controlState.smoothedGamma = THREE.MathUtils.damp(controlState.smoothedGamma, controlState.rawGamma, 18, dt);
+        const relTilt = THREE.MathUtils.clamp(controlState.smoothedGamma - controlState.tiltBaseline, -45, 45);
         const absRel = Math.abs(relTilt);
 
         if (absRel <= TILT_DEADZONE_DEG) {
+          state.targetX = 0;
           controlState.gyroBankTarget = 0;
         } else {
-          const effective = (absRel - TILT_DEADZONE_DEG) / (32 - TILT_DEADZONE_DEG);
-          controlState.gyroBankTarget = THREE.MathUtils.clamp(-Math.sign(relTilt) * effective * 0.42, -0.42, 0.42);
-        }
-
-        if (absRel <= TILT_REARM_DEG) {
-          controlState.tiltNeutralReady = true;
-        } else if (absRel >= TILT_SWITCH_THRESHOLD_DEG && controlState.tiltCooldown <= 0 && controlState.tiltNeutralReady) {
-          steerLane(relTilt > 0 ? 1 : -1);
-          controlState.tiltCooldown = TILT_COOLDOWN_SEC;
-          controlState.tiltNeutralReady = false;
+          const norm = Math.min(1, (absRel - TILT_DEADZONE_DEG) / (TILT_MAX_DEG - TILT_DEADZONE_DEG)) * Math.sign(relTilt);
+          state.targetX = norm * ROAD_HALF_WIDTH;
+          controlState.gyroBankTarget = -norm * 0.34;
         }
       } else {
         controlState.gyroBankTarget = 0;
       }
+      state.prevSteerDir = steerAxis;
 
-      const targetX = LANE_X[state.lane];
-      const prevX = state.bikeX;
-      state.bikeX = THREE.MathUtils.damp(state.bikeX, targetX, 14.5, dt);
-      const latVel = (state.bikeX - prevX) / Math.max(0.001, dt);
+      const prevX = state.playerX;
+      const steerDamping = controlState.touchDragging ? 22 : (controlState.activeMode === 'tilt' ? 13.5 : 16);
+      state.playerX = THREE.MathUtils.damp(state.playerX, state.targetX, steerDamping, dt);
+      const latVel = (state.playerX - prevX) / Math.max(0.001, dt);
 
-      const desiredTilt = THREE.MathUtils.clamp(-latVel * 0.045 + controlState.gyroBankTarget, -0.62, 0.62);
-      state.bikeTilt = THREE.MathUtils.damp(state.bikeTilt, desiredTilt, 11, dt);
+      const desiredTilt = THREE.MathUtils.clamp(-latVel * 0.048 + controlState.gyroBankTarget, -0.62, 0.62);
+      state.bikeTilt = THREE.MathUtils.damp(state.bikeTilt, desiredTilt, 12, dt);
       state.bikeStretchZ = THREE.MathUtils.damp(state.bikeStretchZ, 1.0, 9.5, dt);
 
-      bike.root.position.x = state.bikeX;
+      bike.root.position.x = state.playerX;
       bike.bodyGroup.position.y = 0.85 + Math.sin(state.elapsed * 5.2) * 0.08 + beatPulse * 0.06;
       bike.bodyGroup.rotation.z = state.bikeTilt;
       bike.bodyGroup.rotation.x = state.pulseDashTimer > 0 ? -0.14 : (state.boostTimer > 0 ? -0.08 : 0);
@@ -4378,8 +4474,8 @@
       if (state.trailAccum >= 0.032) {
         state.trailAccum = 0;
         const trailCol = state.boostTimer > 0 ? 0xf5c451 : 0x00f0ff;
-        particles.spawn(state.bikeX - 0.38, 0.86, 2.2, (Math.random() - 0.5) * 1.2, 0.2, 16, 0.28, 0.48, trailCol);
-        particles.spawn(state.bikeX + 0.38, 0.86, 2.2, (Math.random() - 0.5) * 1.2, 0.2, 16, 0.28, 0.48, trailCol);
+        particles.spawn(state.playerX - 0.38, 0.86, 2.2, (Math.random() - 0.5) * 1.2, 0.2, 16, 0.28, 0.48, trailCol);
+        particles.spawn(state.playerX + 0.38, 0.86, 2.2, (Math.random() - 0.5) * 1.2, 0.2, 16, 0.28, 0.48, trailCol);
       }
 
       // Spawn timer
@@ -4398,7 +4494,7 @@
         p.life -= dt;
         p.z -= 125 * dt;
         p.mesh.position.set(p.x, 0, p.z);
-        const reachX = p.wide ? 5.6 : 2.25;
+        const reachX = p.wide ? 5.6 : 2.35;
 
         // Slice orbs and drones hit by the traveling pulse wave
         for (const tType of ['orb', 'drone']) {
@@ -4417,29 +4513,29 @@
       // Magnet Aura range
       const magnetRangeX = state.upgrades.magnetAura > 0 ? (3.2 + state.upgrades.magnetAura * 2.2) : 0;
 
-      // Update Barriers
+      // Update Barriers (Continuous X-Distance Hitbox Collision)
       const barriers = pools.barrier;
       for (let i = 0; i < barriers.length; i++) {
         const b = barriers[i];
         if (!b.active) continue;
         b.z += state.speed * dt;
         b.mesh.position.set(b.x, 0, b.z);
-        if (Math.abs(b.z) < 1.9 && Math.abs(b.x - state.bikeX) < 1.55) {
+        if (Math.abs(b.z) < 1.85 && Math.abs(b.x - state.playerX) < 1.68) {
           handleBarrierImpact(b);
           continue;
         }
         if (b.z > 16) releaseEntity(b);
       }
 
-      // Update Rhythm Orbs (Beat Pulse Scaling + Magnet Pull)
+      // Update Rhythm Orbs (Beat Pulse Scaling + Magnet Pull + Continuous X Hitbox)
       const orbs = pools.orb;
       const orbBeatScale = 1.0 + beatPulse * 0.34;
       for (let i = 0; i < orbs.length; i++) {
         const o = orbs[i];
         if (!o.active) continue;
         o.z += state.speed * dt;
-        if (magnetRangeX > 0 && o.z > -38 && o.z < 4 && Math.abs(o.x - state.bikeX) <= magnetRangeX) {
-          o.x = THREE.MathUtils.damp(o.x, state.bikeX, 8 + state.upgrades.magnetAura * 3, dt);
+        if (magnetRangeX > 0 && o.z > -38 && o.z < 4 && Math.abs(o.x - state.playerX) <= magnetRangeX) {
+          o.x = THREE.MathUtils.damp(o.x, state.playerX, 8 + state.upgrades.magnetAura * 3, dt);
         }
         o.mesh.position.set(o.x, 0, o.z);
         o.mesh.userData.core.rotation.y += dt * 3.2;
@@ -4447,34 +4543,32 @@
         o.mesh.userData.ring.rotation.x += dt * 2.4;
         o.mesh.userData.ring.rotation.y -= dt * 1.8;
 
-        if (Math.abs(o.z) < 2.25 && Math.abs(o.x - state.bikeX) < 1.75) {
+        if (Math.abs(o.z) < 2.25 && Math.abs(o.x - state.playerX) < 1.75) {
           sliceTarget(o, state.pulseDashTimer > 0);
           continue;
         }
         if (o.z > 14) releaseEntity(o);
       }
 
-      // Update Armored Energy Drones (Strafe + Telegraph Behavior)
+      // Update Armored Energy Drones (Continuous Smooth Strafing + Continuous X Hitbox)
       const drones = pools.drone;
       for (let i = 0; i < drones.length; i++) {
         const dr = drones[i];
         if (!dr.active) continue;
         dr.z += state.speed * 0.92 * dt;
-        // Strafe between lanes while still far enough to read clearly
-        if (dr.z < -36) {
+        if (dr.z < -34) {
           dr.strafeTimer -= dt;
           if (dr.strafeTimer <= 0) {
-            dr.lane = dr.targetLane;
-            dr.targetLane = (dr.lane + 1) % 3;
-            dr.strafeTimer = 1.1;
+            dr.targetX = randomTrackX(3.5);
+            dr.strafeTimer = 1.15;
           }
-          dr.x = THREE.MathUtils.damp(dr.x, LANE_X[dr.lane], 4.5, dt);
+          dr.x = THREE.MathUtils.damp(dr.x, dr.targetX, 3.8, dt);
         }
         dr.mesh.position.set(dr.x, Math.sin(state.elapsed * 5 + i) * 0.18, dr.z);
         dr.mesh.userData.ring.rotation.z += dt * 3.5;
         dr.mesh.userData.ring.scale.setScalar(1.15 + beatPulse * 0.25);
 
-        if (Math.abs(dr.z) < 2.2 && Math.abs(dr.x - state.bikeX) < 1.75) {
+        if (Math.abs(dr.z) < 2.15 && Math.abs(dr.x - state.playerX) < 1.75) {
           if (state.pulseDashTimer > 0 || state.boostTimer > 0) {
             sliceTarget(dr, true);
           } else {
@@ -4485,14 +4579,14 @@
         if (dr.z > 16) releaseEntity(dr);
       }
 
-      // Update Gold Boost Pads
+      // Update Gold Boost Pads (Continuous X Hitbox)
       const boosts = pools.boost;
       for (let i = 0; i < boosts.length; i++) {
         const bp = boosts[i];
         if (!bp.active) continue;
         bp.z += state.speed * dt;
         bp.mesh.position.set(bp.x, 0, bp.z);
-        if (Math.abs(bp.z) < 2.9 && Math.abs(bp.x - state.bikeX) < 1.8) {
+        if (Math.abs(bp.z) < 2.85 && Math.abs(bp.x - state.playerX) < 1.85) {
           const dur = 4.4 * (1 + state.upgrades.hyperCapacitor * 0.4);
           state.boostTimer = Math.max(state.boostTimer, dur);
           state.score += 500 * computeMultiplier();
@@ -4507,20 +4601,20 @@
         if (bp.z > 16) releaseEntity(bp);
       }
 
-      // Update Energy Shield Cells
+      // Update Energy Shield Cells (Magnet Pull + Continuous X Hitbox)
       const shields = pools.shield;
       for (let i = 0; i < shields.length; i++) {
         const sc = shields[i];
         if (!sc.active) continue;
         sc.z += state.speed * dt;
-        if (magnetRangeX > 0 && sc.z > -38 && sc.z < 4 && Math.abs(sc.x - state.bikeX) <= magnetRangeX) {
-          sc.x = THREE.MathUtils.damp(sc.x, state.bikeX, 8 + state.upgrades.magnetAura * 3, dt);
+        if (magnetRangeX > 0 && sc.z > -38 && sc.z < 4 && Math.abs(sc.x - state.playerX) <= magnetRangeX) {
+          sc.x = THREE.MathUtils.damp(sc.x, state.playerX, 8 + state.upgrades.magnetAura * 3, dt);
         }
         sc.mesh.position.set(sc.x, 0, sc.z);
         sc.mesh.userData.gem.rotation.y += dt * 2.5;
         sc.mesh.userData.halo.rotation.x += dt * 2.2;
 
-        if (Math.abs(sc.z) < 2.2 && Math.abs(sc.x - state.bikeX) < 1.75) {
+        if (Math.abs(sc.z) < 2.2 && Math.abs(sc.x - state.playerX) < 1.75) {
           if (state.shields < state.maxShields) {
             state.shields += 1;
             renderShieldSockets();
@@ -4572,12 +4666,12 @@
       const sx = (Math.random() - 0.5) * 0.85 * shake;
       const sy = (Math.random() - 0.5) * 0.65 * shake;
 
-      _camTargetPos.set(state.bikeX * 0.58 + sx, 4.15 + sy + beatPulse * 0.05, 8.9);
+      _camTargetPos.set(state.playerX * 0.58 + sx, 4.15 + sy + beatPulse * 0.05, 8.9);
       camera.position.x = THREE.MathUtils.damp(camera.position.x, _camTargetPos.x, 9.5, dt);
       camera.position.y = THREE.MathUtils.damp(camera.position.y, _camTargetPos.y, 9.5, dt);
       camera.position.z = THREE.MathUtils.damp(camera.position.z, _camTargetPos.z, 9.5, dt);
 
-      _camLookAt.set(state.bikeX * 0.32, 1.45, -16);
+      _camLookAt.set(state.playerX * 0.32, 1.45, -16);
       camera.lookAt(_camLookAt);
       camera.rotation.z = THREE.MathUtils.damp(camera.rotation.z, state.bikeTilt * 0.14, 7, dt);
     }

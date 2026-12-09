@@ -282,10 +282,10 @@ export function computePersistedProgress(
 export type ControlModeSetting = 'auto' | 'buttons' | 'tilt';
 export type ActiveControlMode = 'buttons' | 'tilt';
 
-export const TILT_DEADZONE_DEG = 8;
-export const TILT_SWITCH_THRESHOLD_DEG = 22;
-export const TILT_REARM_DEG = 14;
-export const TILT_COOLDOWN_SEC = 0.36;
+export const ROAD_HALF_WIDTH = 4.5;
+export const TILT_DEADZONE_DEG = 3;
+export const TILT_MAX_DEG = 25;
+export const ANALOG_SLIDE_SPEED = 13.5;
 
 export function resolveControlMode(
   setting: ControlModeSetting,
@@ -297,63 +297,73 @@ export function resolveControlMode(
   return isMobileDevice && gyroAvailable ? 'tilt' : 'buttons';
 }
 
-export interface TiltStepResult {
+export interface ContinuousTiltResult {
   relativeDeg: number;
-  steerDelta: -1 | 0 | 1;
-  nextCooldown: number;
-  nextNeutralReady: boolean;
+  normalized: number;
+  targetX: number;
   bankRadians: number;
 }
 
 /**
- * Evaluates gyroscope gamma tilt relative to a calibrated baseline.
- * Enforces ±8° deadzone, ±22° lane switch threshold, re-arm/cooldown anti-jitter,
- * and smooth hoverbike roll feedback.
+ * Maps gyroscope gamma angle continuously to track X in [-roadHalfWidth, +roadHalfWidth].
+ * Applies a ±3° neutral deadzone around the calibrated baseline and reaches full road edge at ±25°.
  */
-export function evaluateGyroTilt(
+export function mapContinuousGyroTilt(
   rawGammaDeg: number,
   baselineDeg: number,
-  cooldownSec: number,
-  neutralReady: boolean,
-  dt: number,
-): TiltStepResult {
+  roadHalfWidth: number = ROAD_HALF_WIDTH,
+): ContinuousTiltResult {
   const relativeDeg = Math.max(-45, Math.min(45, rawGammaDeg - baselineDeg));
   const absTilt = Math.abs(relativeDeg);
-  let nextCooldown = Math.max(0, cooldownSec - Math.max(0, dt));
-  let nextNeutralReady = neutralReady;
-  let steerDelta: -1 | 0 | 1 = 0;
 
   if (absTilt <= TILT_DEADZONE_DEG) {
-    nextNeutralReady = true;
     return {
       relativeDeg,
-      steerDelta: 0,
-      nextCooldown,
-      nextNeutralReady,
+      normalized: 0,
+      targetX: 0,
       bankRadians: 0,
     };
   }
 
-  if (absTilt <= TILT_REARM_DEG) {
-    nextNeutralReady = true;
-  }
-
-  if (absTilt >= TILT_SWITCH_THRESHOLD_DEG && nextCooldown <= 0 && nextNeutralReady) {
-    steerDelta = relativeDeg > 0 ? 1 : -1;
-    nextCooldown = TILT_COOLDOWN_SEC;
-    nextNeutralReady = false;
-  }
-
-  const effectiveDeg =
-    Math.sign(relativeDeg) * Math.max(0, absTilt - TILT_DEADZONE_DEG);
-  const bankRadians = Math.max(-0.48, Math.min(0.48, -effectiveDeg * 0.016));
+  const span = Math.max(1, TILT_MAX_DEG - TILT_DEADZONE_DEG);
+  const mag = Math.min(1, (absTilt - TILT_DEADZONE_DEG) / span);
+  const normalized = Math.sign(relativeDeg) * mag;
+  const targetX = normalized * roadHalfWidth;
+  const bankRadians = -normalized * 0.42;
 
   return {
     relativeDeg,
-    steerDelta,
-    nextCooldown,
-    nextNeutralReady,
+    normalized,
+    targetX,
     bankRadians,
   };
 }
+
+/**
+ * Advances continuous analog targetX from held left/right input (-1..+1) clamped to track edges.
+ */
+export function stepContinuousSteer(
+  currentTargetX: number,
+  steerAxis: number,
+  dt: number,
+  slideSpeed: number = ANALOG_SLIDE_SPEED,
+  roadHalfWidth: number = ROAD_HALF_WIDTH,
+): number {
+  const next = currentTargetX + steerAxis * slideSpeed * Math.max(0, dt);
+  return Math.max(-roadHalfWidth, Math.min(roadHalfWidth, next));
+}
+
+/**
+ * Continuous 2D (X, Z) hitbox check between hoverbike at (playerX, 0) and an entity at (entityX, entityZ).
+ */
+export function checkContinuousHitbox(
+  playerX: number,
+  entityX: number,
+  entityZ: number,
+  halfWidthX: number,
+  halfDepthZ: number,
+): boolean {
+  return Math.abs(entityZ) < halfDepthZ && Math.abs(entityX - playerX) < halfWidthX;
+}
+
 

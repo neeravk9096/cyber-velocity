@@ -2,17 +2,20 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   applyUpgradeChoice,
+  checkContinuousHitbox,
   computeComboMultiplier,
   computeDifficultyForDistance,
   computePersistedProgress,
   createInitialUpgrades,
   DRAFT_INTERVAL_METERS,
   evaluateBeatTiming,
-  evaluateGyroTilt,
+  mapContinuousGyroTilt,
   pickUpgradeDraftOptions,
   resolveControlMode,
+  ROAD_HALF_WIDTH,
   selectSafeBarrierLanes,
   shouldTriggerUpgradeDraft,
+  stepContinuousSteer,
 } from './rules';
 
 test('beat timing awards PERFECT near downbeat and wrap-around, SYNC mid-window, HIT off-beat', () => {
@@ -95,30 +98,40 @@ test('control mode resolution auto-detects desktop/mobile and falls back cleanly
   assert.equal(resolveControlMode('buttons', true, true), 'buttons');
 });
 
-test('gyro tilt enforces ±8deg deadzone, ±22deg lane threshold, baseline recalibration, and anti-jitter cooldown', () => {
-  // Within ±8° deadzone -> zero steering and zero bank
-  const calm = evaluateGyroTilt(6, 0, 0, true, 0.016);
-  assert.equal(calm.steerDelta, 0);
-  assert.equal(calm.bankRadians, 0);
+test('continuous gyro tilt maps ±3deg deadzone to center and ±25deg smoothly to full track edges', () => {
+  // Inside ±3° deadzone -> dead center
+  const deadzone = mapContinuousGyroTilt(2.5, 0);
+  assert.equal(deadzone.targetX, 0);
+  assert.equal(deadzone.bankRadians, 0);
 
-  // Mid tilt (15°) -> banks bike smoothly without triggering lane switch
-  const mid = evaluateGyroTilt(15, 0, 0, true, 0.016);
-  assert.equal(mid.steerDelta, 0);
-  assert.ok(mid.bankRadians < 0);
+  // Midpoint (+14° = halfway between 3° and 25°) -> +50% of roadHalfWidth
+  const midRight = mapContinuousGyroTilt(14, 0);
+  assert.ok(Math.abs(midRight.targetX - ROAD_HALF_WIDTH * 0.5) < 1e-6);
+  assert.ok(midRight.bankRadians < 0);
 
-  // Past +22° -> triggers right lane switch and sets cooldown + disarms neutralReady
-  const rightSwitch = evaluateGyroTilt(25, 0, 0, true, 0.016);
-  assert.equal(rightSwitch.steerDelta, 1);
-  assert.ok(rightSwitch.nextCooldown > 0.3);
-  assert.equal(rightSwitch.nextNeutralReady, false);
+  // Full tilt (-25° left, +25° right, and beyond) -> clamped smoothly to ±ROAD_HALF_WIDTH
+  const fullLeft = mapContinuousGyroTilt(-25, 0);
+  assert.equal(fullLeft.targetX, -ROAD_HALF_WIDTH);
+  const overRight = mapContinuousGyroTilt(38, 0);
+  assert.equal(overRight.targetX, ROAD_HALF_WIDTH);
 
-  // Sustained shake at +24° before re-entering neutral -> does not double-fire
-  const jitter = evaluateGyroTilt(24, 0, 0, rightSwitch.nextNeutralReady, 0.016);
-  assert.equal(jitter.steerDelta, 0);
-
-  // Recalibrated baseline at +18° makes +18° neutral and -6° (-24° relative) steer left
-  const recenteredNeutral = evaluateGyroTilt(18, 18, 0, true, 0.016);
-  assert.equal(recenteredNeutral.steerDelta, 0);
-  const recenteredLeft = evaluateGyroTilt(-6, 18, 0, true, 0.016);
-  assert.equal(recenteredLeft.steerDelta, -1);
+  // Recalibrated baseline (+12° held steady -> 0; -13° -> full left edge)
+  assert.equal(mapContinuousGyroTilt(12, 12).targetX, 0);
+  assert.equal(mapContinuousGyroTilt(-13, 12).targetX, -ROAD_HALF_WIDTH);
 });
+
+test('continuous hold-to-slide steering and X/Z hitbox collision work smoothly across full road width', () => {
+  // Sliding right continuously from center and clamping at +ROAD_HALF_WIDTH
+  const slid = stepContinuousSteer(0, 1, 0.2);
+  assert.ok(slid > 2 && slid < ROAD_HALF_WIDTH);
+  const clampedRight = stepContinuousSteer(4.2, 1, 0.5);
+  assert.equal(clampedRight, ROAD_HALF_WIDTH);
+  const clampedLeft = stepContinuousSteer(-4.1, -1, 0.5);
+  assert.equal(clampedLeft, -ROAD_HALF_WIDTH);
+
+  // Continuous X-distance hitbox check
+  assert.equal(checkContinuousHitbox(2.1, 2.8, 0.4, 1.68, 1.85), true);
+  assert.equal(checkContinuousHitbox(2.1, 4.1, 0.4, 1.68, 1.85), false);
+  assert.equal(checkContinuousHitbox(2.1, 2.2, 3.0, 1.68, 1.85), false);
+});
+
